@@ -1,0 +1,9 @@
+dist/
+dist-arm64/
+sources/
+__pycache__/
+*.deb
+*.buildinfo
+*.changes
+*.dsc
+*.tar.*

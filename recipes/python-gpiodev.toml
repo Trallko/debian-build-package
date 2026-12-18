@@ -1,0 +1,19 @@
+[package]
+name = "python3-gpiodev"
+version = "0.0.1"
+maintainer = "Дмитрий Старостин <dstarostin@astralinux.ru>"
+description = "Library to operate GPIO pins via character device"
+homepage = "https://github.com/bookwar/python-gpiodev"
+copyright = "2017 Aleksandra Fedorova"
+license = "Apache-2.0"
+profile = "python"
+architecture = "any"
+section = "python"
+
+[dependencies]
+build_depends = []
+depends = []
+
+[install]
+paths = []
+docs = ["README.md", "LICENSE"]

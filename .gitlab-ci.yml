@@ -1,0 +1,71 @@
+stages:
+  - test
+  - package
+
+default:
+  image: debian:bookworm-slim
+
+variables:
+  DEBIAN_FRONTEND: noninteractive
+
+smoke:
+  stage: test
+  before_script:
+    - apt-get update
+    - apt-get install -y --no-install-recommends make python3
+  script:
+    - sh tests/smoke.sh
+
+build-test-package:
+  stage: package
+  before_script:
+    - apt-get update
+    - apt-get install -y --no-install-recommends build-essential ca-certificates debhelper devscripts dh-python fakeroot git lintian pybuild-plugin-pyproject python3-all-dev python3-setuptools python3-wheel
+  script:
+    - python3 debians-build git https://github.com/bookwar/python-gpiodev --ref master --config recipes/python-gpiodev.toml --force --output dist
+    - MAIN_DEB="$(find dist -maxdepth 1 -type f -name 'python3-gpiodev_*.deb' ! -name '*-dbgsym*' -print -quit)"
+    - test -n "$MAIN_DEB"
+    - dpkg-deb --info "$MAIN_DEB"
+    - dpkg-deb --contents "$MAIN_DEB"
+    - lintian --pedantic "$MAIN_DEB"
+    - dpkg -i "$MAIN_DEB"
+    - python3 -c 'import gpiodev; print(gpiodev.GPIOChip)'
+  artifacts:
+    name: debian-build-package-${CI_COMMIT_REF_SLUG}-${CI_COMMIT_SHORT_SHA}
+    paths:
+      - dist/*.deb
+      - dist/*.buildinfo
+      - dist/*.changes
+    expire_in: 1 week
+
+build-arm64-test-package:
+  stage: package
+  before_script:
+    - dpkg --add-architecture arm64
+    - apt-get update
+    - apt-get install -y --no-install-recommends build-essential ca-certificates cmake crossbuild-essential-arm64 debhelper fakeroot lintian python3 libgcc-s1:arm64 libc6:arm64 libstdc++6:arm64
+  script:
+    - cp -a tests/fixtures/hello-c /tmp/debians-hello
+    - python3 debians-build init /tmp/debians-hello
+        --name debians-hello
+        --version 0.1
+        --maintainer "Debians Build CI <ci@example.invalid>"
+        --description "Minimal C package for arm64 build testing"
+        --profile cmake
+        --architecture any
+        --host-arch arm64
+        --force
+    - python3 debians-build build /tmp/debians-hello --host-arch arm64 --output dist-arm64
+    - ARM64_DEB="$(find dist-arm64 -maxdepth 1 -type f -name 'debians-hello_*.deb' -print -quit)"
+    - test -n "$ARM64_DEB"
+    - test "$(dpkg-deb -f "$ARM64_DEB" Architecture)" = "arm64"
+    - dpkg-deb --info "$ARM64_DEB"
+    - dpkg-deb --contents "$ARM64_DEB"
+    - lintian --pedantic "$ARM64_DEB"
+  artifacts:
+    name: debian-build-package-arm64-${CI_COMMIT_REF_SLUG}-${CI_COMMIT_SHORT_SHA}
+    paths:
+      - dist-arm64/*.deb
+      - dist-arm64/*.buildinfo
+      - dist-arm64/*.changes
+    expire_in: 1 week

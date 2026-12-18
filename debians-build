@@ -1,0 +1,665 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tomllib
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+
+PROFILES = ("auto", "python", "cmake", "make", "autotools", "meson", "copy")
+GENERATED_FILES = (
+    "control",
+    "changelog",
+    "rules",
+    "copyright",
+    "README.Debian",
+    "install",
+    "docs",
+    "debians-build.json",
+)
+
+
+@dataclass
+class Recipe:
+    name: str
+    version: str
+    revision: str
+    maintainer: str
+    description: str
+    long_description: str
+    homepage: str
+    copyright_notice: str
+    license_name: str
+    profile: str
+    architecture: str
+    host_architecture: str
+    section: str
+    priority: str
+    distribution: str
+    depends: list[str]
+    build_depends: list[str]
+    install_paths: list[tuple[str, str]]
+    docs: list[str]
+
+
+def run(
+    command: list[str],
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+) -> None:
+    print("+", " ".join(command), file=sys.stderr)
+    subprocess.run(command, cwd=cwd, env=env, check=True)
+
+
+def command_output(command: list[str], cwd: Path | None = None) -> str:
+    return subprocess.check_output(command, cwd=cwd, text=True).strip()
+
+
+def detect_profile(source: Path) -> str:
+    files = {
+        "pyproject.toml": "python",
+        "setup.py": "python",
+        "setup.cfg": "python",
+        "CMakeLists.txt": "cmake",
+        "meson.build": "meson",
+        "Makefile": "make",
+        "configure": "autotools",
+        "configure.ac": "autotools",
+        "configure.in": "autotools",
+    }
+    for filename, profile in files.items():
+        if (source / filename).is_file():
+            return profile
+    return "copy"
+
+
+def default_maintainer() -> str:
+    name = os.environ.get("DEBFULLNAME") or os.environ.get("USER") or "Debian Builder"
+    email = os.environ.get("DEBEMAIL") or f"{os.environ.get('USER', 'builder')}@localhost"
+    return f"{name} <{email}>"
+
+
+def default_host_architecture() -> str:
+    return command_output(["dpkg", "--print-architecture"])
+
+
+def normalize_version(version: str) -> str:
+    version = version.strip().lstrip("vV")
+    version = version.replace("/", "+").replace(" ", "")
+    if not version:
+        return "0.1"
+    if version[0].isdigit():
+        return version
+    return "0.1." + version
+
+
+def normalize_package_name(name: str) -> str:
+    name = name.strip().lower().replace("_", "-")
+    if not re.fullmatch(r"[a-z0-9][a-z0-9+.-]+", name):
+        raise ValueError(f"invalid Debian package name: {name!r}")
+    return name
+
+
+def parse_install_paths(raw_paths: list[str]) -> list[tuple[str, str]]:
+    result: list[tuple[str, str]] = []
+    for raw_path in raw_paths:
+        if " -> " in raw_path:
+            source_path, destination = raw_path.split(" -> ", 1)
+        else:
+            parts = raw_path.split()
+            if len(parts) != 2:
+                raise ValueError(
+                    f"invalid install path {raw_path!r}; use 'source -> /destination'"
+                )
+            source_path, destination = parts
+        result.append((source_path.strip(), destination.strip()))
+    return result
+
+
+def merge_values(config_values: list[str], cli_values: list[str]) -> list[str]:
+    merged: list[str] = []
+    for raw_value in [*config_values, *cli_values]:
+        for value in raw_value.split(","):
+            value = value.strip()
+            if value:
+                merged.append(value)
+    return list(dict.fromkeys(merged))
+
+
+def load_recipe(source: Path, config: Path | None, options: argparse.Namespace) -> Recipe:
+    config_path = config
+    if config_path is None:
+        candidate = source / "debians-build.toml"
+        if candidate.is_file():
+            config_path = candidate
+
+    data: dict[str, Any] = {}
+    if config_path is not None:
+        if not config_path.is_file():
+            raise ValueError(f"recipe does not exist: {config_path}")
+        with config_path.open("rb") as recipe_file:
+            data = tomllib.load(recipe_file)
+
+    package = dict(data.get("package", {}))
+    dependencies = dict(data.get("dependencies", {}))
+    install = dict(data.get("install", {}))
+
+    profile = options.profile or package.get("profile", "auto")
+    if profile == "auto":
+        profile = detect_profile(source)
+
+    name = options.name or package.get("name") or source.name
+    name = normalize_package_name(name)
+    version = normalize_version(options.version or package.get("version", "0.1"))
+    revision = options.revision or package.get("revision", "1")
+    maintainer = options.maintainer or package.get("maintainer") or default_maintainer()
+    description = options.description or package.get("description") or f"{name} packaged from upstream sources"
+    long_description = options.long_description or package.get(
+        "long_description", "This package was generated with debians-build."
+    )
+
+    default_architecture = "all" if profile in ("python", "copy") else "any"
+    architecture = options.architecture or package.get("architecture", default_architecture)
+    if profile == "python":
+        setup = source / "setup.py"
+        has_native_extension = bool(setup.exists() and "Extension(" in setup.read_text(encoding="utf-8", errors="ignore"))
+        default_architecture = "any" if has_native_extension else "all"
+        architecture = options.architecture or package.get("architecture", default_architecture)
+    host_architecture = (
+        options.host_arch
+        or package.get("host_architecture")
+        or default_host_architecture()
+    )
+
+    raw_paths = [
+        *install.get("paths", []),
+        *options.install_path,
+    ]
+    docs = merge_values(list(install.get("docs", [])), options.doc)
+    return Recipe(
+        name=name,
+        version=version,
+        revision=str(revision),
+        maintainer=maintainer,
+        description=description,
+        long_description=long_description,
+        homepage=options.homepage or package.get("homepage", ""),
+        copyright_notice=options.copyright or package.get("copyright", "UNKNOWN"),
+        license_name=options.license or package.get("license", "UNKNOWN"),
+        profile=profile,
+        architecture=architecture,
+        host_architecture=host_architecture,
+        section=options.section or package.get("section", "utils"),
+        priority=options.priority or package.get("priority", "optional"),
+        distribution=options.distribution or package.get("distribution", "unstable"),
+        depends=merge_values(list(dependencies.get("depends", [])), options.runtime_dep),
+        build_depends=merge_values(list(dependencies.get("build_depends", [])), options.build_dep),
+        install_paths=parse_install_paths(raw_paths),
+        docs=docs,
+    )
+
+
+def profile_build_depends(recipe: Recipe) -> list[str]:
+    cross_build = recipe.host_architecture != default_host_architecture()
+
+    def native_dependency(dependency: str) -> str:
+        return f"{dependency}:native" if cross_build else dependency
+
+    if recipe.profile == "python":
+        deps = [
+            native_dependency("dh-python"),
+            native_dependency("pybuild-plugin-pyproject"),
+            native_dependency("python3-setuptools"),
+            native_dependency("python3-wheel"),
+        ]
+        deps.append(
+            native_dependency("python3-all-dev" if recipe.architecture == "any" else "python3-all")
+        )
+        return deps
+    if recipe.profile == "cmake":
+        return [native_dependency("build-essential"), native_dependency("cmake")]
+    if recipe.profile == "make":
+        return [native_dependency("build-essential")]
+    if recipe.profile == "autotools":
+        return [
+            native_dependency("build-essential"),
+            native_dependency("autoconf"),
+            native_dependency("automake"),
+            native_dependency("libtool"),
+            native_dependency("pkg-config"),
+        ]
+    if recipe.profile == "meson":
+        return [
+            native_dependency("build-essential"),
+            native_dependency("meson"),
+            native_dependency("ninja-build"),
+        ]
+    return []
+
+
+def package_depends(recipe: Recipe) -> list[str]:
+    deps: list[str] = []
+    if recipe.profile == "python":
+        deps.append("${python3:Depends}")
+    if recipe.architecture == "any" and recipe.profile != "copy":
+        deps.append("${shlibs:Depends}")
+    deps.append("${misc:Depends}")
+    deps.extend(recipe.depends)
+    return deps
+
+
+def changelog_date() -> str:
+    now = datetime.now(timezone.utc)
+    days = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+    months = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+    return f"{days[now.weekday()]}, {now.day:02d} {months[now.month - 1]} {now.year} {now.hour:02d}:{now.minute:02d}:{now.second:02d} +0000"
+
+
+def debian_long_description(description: str, long_description: str) -> str:
+    lines = [f" {long_description.strip()}"]
+    if len(lines[0]) > 80:
+        lines = [" ."]
+        words = long_description.strip().split()
+        current = ""
+        for word in words:
+            if current and len(current) + 1 + len(word) > 72:
+                lines.append(" " + current)
+                current = word
+            else:
+                current = word if not current else current + " " + word
+        if current:
+            lines.append(" " + current)
+    return "\n".join(lines)
+
+
+def render_control(recipe: Recipe) -> str:
+    build_depends = [
+        "debhelper-compat (= 13)",
+        *profile_build_depends(recipe),
+        *recipe.build_depends,
+    ]
+    unique_build_depends = list(dict.fromkeys(build_depends))
+    depends = list(dict.fromkeys(package_depends(recipe)))
+    homepage = f"\nHomepage: {recipe.homepage}" if recipe.homepage else ""
+    build_depends_text = ",\n ".join(unique_build_depends)
+    depends_text = ",\n ".join(depends)
+    return f"""Source: {recipe.name}
+Section: {recipe.section}
+Priority: {recipe.priority}
+Maintainer: {recipe.maintainer}
+Build-Depends:
+ {build_depends_text}
+Standards-Version: 4.6.2{homepage}
+Rules-Requires-Root: no
+
+Package: {recipe.name}
+Architecture: {recipe.architecture}
+Depends:
+ {depends_text}
+Description: {recipe.description}
+{debian_long_description(recipe.description, recipe.long_description)}
+"""
+
+
+def python_build_system(source: Path) -> str:
+    if (source / "pyproject.toml").is_file():
+        return "pyproject"
+    if (source / "setup.py").is_file() or (source / "setup.cfg").is_file():
+        return "distutils"
+    return "pyproject"
+
+
+def render_rules(profile: str, source: Path) -> str:
+    if profile == "python":
+        return (
+            "#!/usr/bin/make -f\n\n"
+            f"export PYBUILD_SYSTEM = {python_build_system(source)}\n\n"
+            "%:\n\tdh $@ --with python3 --buildsystem=pybuild\n"
+        )
+    if profile == "cmake":
+        return "#!/usr/bin/make -f\n\n%:\n\tdh $@ --buildsystem=cmake\n"
+    if profile == "autotools":
+        return "#!/usr/bin/make -f\n\n%:\n\tdh $@ --buildsystem=autoconf\n"
+    if profile == "meson":
+        return "#!/usr/bin/make -f\n\n%:\n\tdh $@ --buildsystem=meson\n"
+    if profile == "copy":
+        return "#!/usr/bin/make -f\n\n%:\n\tdh $@\n\noverride_dh_auto_build:\n\noverride_dh_auto_test:\n\noverride_dh_auto_install:\n\tdh_install\n"
+    return "#!/usr/bin/make -f\n\n%:\n\tdh $@\n"
+
+
+def write_debian(source: Path, recipe: Recipe, force: bool) -> None:
+    debian_dir = source / "debian"
+    if debian_dir.exists() and not force:
+        raise RuntimeError(f"{debian_dir} already exists; use --force to overwrite generated files")
+    if recipe.profile == "copy" and not recipe.install_paths:
+        raise RuntimeError("profile 'copy' requires [install.paths] in the recipe")
+
+    debian_dir.mkdir(exist_ok=True)
+    if force:
+        for generated_file in GENERATED_FILES:
+            generated_path = debian_dir / generated_file
+            if generated_path.exists():
+                generated_path.unlink()
+    (debian_dir / "source").mkdir(exist_ok=True)
+    (debian_dir / "source" / "format").write_text("3.0 (native)\n", encoding="utf-8")
+    metadata = {"host_architecture": recipe.host_architecture}
+    (debian_dir / "debians-build.json").write_text(
+        json.dumps(metadata, indent=2) + "\n", encoding="utf-8"
+    )
+    (debian_dir / "control").write_text(render_control(recipe), encoding="utf-8")
+    (debian_dir / "rules").write_text(render_rules(recipe.profile, source), encoding="utf-8")
+    (debian_dir / "rules").chmod(0o755)
+
+    changelog = f"""{recipe.name} ({recipe.version}-{recipe.revision}) {recipe.distribution}; urgency=medium
+
+  * Initial Debian package generated by debians-build.
+
+ -- {recipe.maintainer}  {changelog_date()}
+"""
+    (debian_dir / "changelog").write_text(changelog, encoding="utf-8")
+    (debian_dir / "copyright").write_text(
+        "Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/\n"
+        "Upstream-Name: " + recipe.name + "\n"
+        "Files: *\n"
+        "Copyright: " + recipe.copyright_notice + "\n"
+        "License: " + recipe.license_name + "\n",
+        encoding="utf-8",
+    )
+    (debian_dir / "README.Debian").write_text(
+        "This package was generated by debians-build. Review control, copyright,\n"
+        "dependencies and install paths before publishing it.\n",
+        encoding="utf-8",
+    )
+
+    if recipe.install_paths:
+        content = "\n".join(f"{source_path} {destination}" for source_path, destination in recipe.install_paths)
+        (debian_dir / "install").write_text(content + "\n", encoding="utf-8")
+    if recipe.docs:
+        (debian_dir / "docs").write_text("\n".join(recipe.docs) + "\n", encoding="utf-8")
+
+    print(f"Created Debian metadata in {debian_dir}", file=sys.stderr)
+    print(
+        f"Profile: {recipe.profile}; package: {recipe.name} "
+        f"({recipe.architecture}, host: {recipe.host_architecture})",
+        file=sys.stderr,
+    )
+
+
+def require_source(source: Path) -> None:
+    if not source.is_dir():
+        raise RuntimeError(f"source directory does not exist: {source}")
+    if not any(source.iterdir()):
+        raise RuntimeError(f"source directory is empty: {source}")
+
+
+def copy_artifacts(source: Path, output: Path) -> list[Path]:
+    output.mkdir(parents=True, exist_ok=True)
+    artifacts: list[Path] = []
+    for pattern in ("*.deb", "*.buildinfo", "*.changes", "*.dsc"):
+        artifacts.extend(source.parent.glob(pattern))
+    copied = []
+    for artifact in sorted(set(artifacts)):
+        if "-build-deps" in artifact.name:
+            continue
+        destination = output / artifact.name
+        shutil.copy2(artifact, destination)
+        copied.append(destination)
+    if not copied:
+        raise RuntimeError("build finished but no package artifacts were found")
+    return copied
+
+
+def read_host_architecture(source: Path, override: str | None = None) -> str:
+    if override is not None:
+        return override
+    metadata_path = source / "debian" / "debians-build.json"
+    if metadata_path.is_file():
+        with metadata_path.open(encoding="utf-8") as metadata_file:
+            metadata = json.load(metadata_file)
+        host_architecture = metadata.get("host_architecture")
+        if isinstance(host_architecture, str) and host_architecture:
+            return host_architecture
+    return default_host_architecture()
+
+
+def build_host(source: Path, output: Path, host_architecture: str | None = None) -> None:
+    if not (source / "debian" / "control").is_file():
+        raise RuntimeError("debian/control is missing; run 'debians-build init' first")
+    target_architecture = read_host_architecture(source, host_architecture)
+    command = ["dpkg-buildpackage", "-us", "-uc", "-b", "-a", target_architecture]
+    environment = os.environ.copy()
+    cross_build = target_architecture != default_host_architecture()
+    if cross_build:
+        command.extend(["-Pcross", "-d"])
+        build_options = environment.get("DEB_BUILD_OPTIONS", "")
+        if "nocheck" not in build_options.split():
+            environment["DEB_BUILD_OPTIONS"] = f"{build_options} nocheck".strip()
+    run(command, cwd=source, env=environment if cross_build else None)
+    for artifact in copy_artifacts(source, output):
+        print(artifact)
+
+
+def docker_build_image(image: str, project_root: Path) -> None:
+    run(["docker", "build", "-t", image, str(project_root)])
+
+
+def build_docker(
+    source: Path,
+    output: Path,
+    image: str,
+    project_root: Path,
+    host_architecture: str | None = None,
+) -> None:
+    if shutil.which("docker") is None:
+        raise RuntimeError("docker is not installed")
+    if not (source / "debian" / "control").is_file():
+        raise RuntimeError("debian/control is missing; run 'debians-build init' first")
+
+    inspect = subprocess.run(
+        ["docker", "image", "inspect", image],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    if inspect.returncode != 0:
+        docker_build_image(image, project_root)
+
+    output.mkdir(parents=True, exist_ok=True)
+    source = source.resolve()
+    output = output.resolve()
+    target_architecture = read_host_architecture(source, host_architecture)
+    script = r"""
+set -euo pipefail
+cd /work/source
+BUILD_ARCH="$(dpkg --print-architecture)"
+if [ "$TARGET_ARCH" = "$BUILD_ARCH" ]; then
+  mk-build-deps -i -t 'apt-get -y --no-install-recommends' debian/control
+else
+  mk-build-deps --arch "$TARGET_ARCH" --host-arch "$TARGET_ARCH" \
+    --build-arch "$BUILD_ARCH" -i \
+    -t 'apt-get -y --no-install-recommends' debian/control
+fi
+chown "${HOST_UID}:${HOST_GID}" /work
+if [ "$TARGET_ARCH" = "$BUILD_ARCH" ]; then
+  setpriv --reuid="${HOST_UID}" --regid="${HOST_GID}" --clear-groups \
+    env HOME=/tmp dpkg-buildpackage -us -uc -b -a "$TARGET_ARCH"
+else
+  setpriv --reuid="${HOST_UID}" --regid="${HOST_GID}" --clear-groups \
+    env HOME=/tmp DEB_BUILD_OPTIONS=nocheck \
+    dpkg-buildpackage -us -uc -b -a "$TARGET_ARCH" -Pcross -d
+fi
+find /work -maxdepth 1 -type f \
+  \( -name '*.deb' -o -name '*.buildinfo' -o -name '*.changes' \) \
+  ! -name '*-build-deps*' -exec cp '{}' /work/out/ \;
+chown -R "${HOST_UID}:${HOST_GID}" /work/out
+"""
+    run([
+        "docker", "run", "--rm",
+        "-e", f"HOST_UID={os.getuid()}",
+        "-e", f"HOST_GID={os.getgid()}",
+        "-e", f"TARGET_ARCH={target_architecture}",
+        "-v", f"{source}:/work/source",
+        "-v", f"{output}:/work/out",
+        image,
+        "/bin/bash", "-lc", script,
+    ])
+    artifacts = sorted(output.glob("*.deb"))
+    if not artifacts:
+        raise RuntimeError("Docker build produced no .deb files")
+    for artifact in artifacts:
+        print(artifact)
+
+
+def repository_name(url: str) -> str:
+    path = url.rstrip("/").split("/")[-1]
+    if path.endswith(".git"):
+        path = path[:-4]
+    return path
+
+
+def clone_repository(url: str, ref: str | None, destination: Path) -> Path:
+    if destination.exists():
+        if not (destination / ".git").is_dir():
+            raise RuntimeError(f"{destination} exists and is not a Git repository")
+        run(["git", "-C", str(destination), "fetch", "--all", "--tags"])
+        if ref is not None:
+            run(["git", "-C", str(destination), "checkout", ref])
+        return destination
+
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if ref is None:
+        run(["git", "clone", url, str(destination)])
+        return destination
+
+    shallow = subprocess.run(
+        ["git", "clone", "--depth=1", "--branch", ref, url, str(destination)],
+    )
+    if shallow.returncode == 0:
+        return destination
+    print("Shallow clone failed; using a full clone", file=sys.stderr)
+    run(["git", "clone", url, str(destination)])
+    run(["git", "-C", str(destination), "checkout", ref])
+    return destination
+
+
+def add_recipe_arguments(parser: argparse.ArgumentParser, include_build: bool = False) -> None:
+    parser.add_argument("--config", type=Path)
+    parser.add_argument("--name")
+    parser.add_argument("--version")
+    parser.add_argument("--maintainer")
+    parser.add_argument("--description")
+    parser.add_argument("--homepage")
+    parser.add_argument("--copyright")
+    parser.add_argument("--license")
+    parser.add_argument("--long-description")
+    parser.add_argument("--section")
+    parser.add_argument("--priority")
+    parser.add_argument("--distribution")
+    parser.add_argument("--profile", choices=PROFILES)
+    parser.add_argument("--architecture", choices=("any", "all", "linux-any"))
+    parser.add_argument(
+        "--host-arch", "--target-arch", dest="host_arch",
+        choices=("amd64", "arm64"),
+        help="Debian architecture to build for (default: current architecture)",
+    )
+    parser.add_argument("--revision")
+    parser.add_argument("--build-dep", action="append", default=[],
+                        help="Build-Depends package; repeat or use commas")
+    parser.add_argument("--runtime-dep", action="append", default=[],
+                        help="runtime Depends package; repeat or use commas")
+    parser.add_argument("--install-path", action="append", default=[],
+                        help="install mapping: 'source -> destination'")
+    parser.add_argument("--doc", action="append", default=[],
+                        help="file installed as documentation")
+    if include_build:
+        parser.add_argument("--output", type=Path, default=Path("dist"))
+
+
+def parser() -> argparse.ArgumentParser:
+    root = argparse.ArgumentParser(description="Build Debian packages from arbitrary upstream sources")
+    commands = root.add_subparsers(dest="command", required=True)
+
+    init = commands.add_parser("init", help="generate debian/ metadata")
+    init.add_argument("source", type=Path)
+    add_recipe_arguments(init)
+    init.add_argument("--force", action="store_true")
+
+    build = commands.add_parser("build", help="build on the host")
+    build.add_argument("source", type=Path)
+    build.add_argument("--output", type=Path, default=Path("dist"))
+    build.add_argument(
+        "--host-arch", "--target-arch", dest="host_arch",
+        choices=("amd64", "arm64"),
+    )
+
+    docker = commands.add_parser("docker", help="build in the prepared Debian container")
+    docker.add_argument("source", type=Path)
+    docker.add_argument("--output", type=Path, default=Path("dist"))
+    docker.add_argument("--image", default="debians-build:bookworm")
+    docker.add_argument(
+        "--host-arch", "--target-arch", dest="host_arch",
+        choices=("amd64", "arm64"),
+    )
+
+    git = commands.add_parser("git", help="clone, initialize and build a Git repository")
+    git.add_argument("url")
+    git.add_argument("--ref")
+    git.add_argument("--destination", type=Path, default=None)
+    add_recipe_arguments(git, include_build=True)
+    git.add_argument("--image", default="debians-build:bookworm")
+    git.add_argument("--docker", action="store_true")
+    git.add_argument("--no-build", action="store_true")
+    git.add_argument("--force", action="store_true")
+    return root
+
+
+def main() -> None:
+    args = parser().parse_args()
+    project_root = Path(__file__).resolve().parent
+
+    if args.command == "init":
+        source = args.source.resolve()
+        require_source(source)
+        recipe = load_recipe(source, args.config, args)
+        write_debian(source, recipe, args.force)
+        return
+
+    if args.command == "build":
+        source = args.source.resolve()
+        require_source(source)
+        build_host(source, args.output, args.host_arch)
+        return
+
+    if args.command == "docker":
+        source = args.source.resolve()
+        require_source(source)
+        build_docker(source, args.output, args.image, project_root, args.host_arch)
+        return
+
+    destination = args.destination or project_root / "sources" / repository_name(args.url)
+    source = clone_repository(args.url, args.ref, destination).resolve()
+    require_source(source)
+    recipe = load_recipe(source, args.config, args)
+    write_debian(source, recipe, args.force)
+    if args.no_build:
+        return
+    if args.docker:
+        build_docker(source, args.output, args.image, project_root, args.host_arch)
+    else:
+        build_host(source, args.output, args.host_arch)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as error:
+        print(f"error: {error}", file=sys.stderr)
+        raise SystemExit(1)
